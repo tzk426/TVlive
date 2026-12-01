@@ -68,7 +68,7 @@ if ($action === 'bing') {
 }
 // ======================== 测试接口 ========================
 if ($action === 'test') {
-    header('Content-Type: application/json');
+    header('Content-Type: application/json; charset=utf-8');
     header('Access-Control-Allow-Origin: *');
     
     $input = file_get_contents('php://input');
@@ -125,51 +125,98 @@ if ($action === 'test') {
 
 // ======================== 片段请求处理 ========================
 if ($action === 'segment') {
-    $ch = curl_init();
-    curl_setopt_array($ch, [
-        CURLOPT_URL => $url,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_MAXREDIRS => CURL_MAX_REDIRS,
-        CURLOPT_TIMEOUT => CURL_TIMEOUT,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_USERAGENT => USER_AGENT,
-    ]);
-    
-    if (!empty($proxyHost) && !empty($proxyPort)) {
-        curl_setopt($ch, CURLOPT_PROXY, $proxyHost . ':' . $proxyPort);
-        curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5_HOSTNAME);
-        if (!empty($proxyUser)) {
-            curl_setopt($ch, CURLOPT_PROXYUSERPWD, $proxyUser . ':' . $proxyPass);
+    $rangeHeader = isset($_SERVER['HTTP_RANGE']) ? $_SERVER['HTTP_RANGE'] : '';
+
+    // 通用转发：记录源站响应头，便于原样透传
+    $fetchSegment = function ($range) use ($url, $proxyHost, $proxyPort, $proxyUser, $proxyPass) {
+        $ch = curl_init();
+        curl_setopt_array($ch, [
+            CURLOPT_URL => $url,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS => CURL_MAX_REDIRS,
+            CURLOPT_TIMEOUT => CURL_TIMEOUT,
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => false,
+            CURLOPT_USERAGENT => USER_AGENT,
+        ]);
+
+        if (!empty($proxyHost) && !empty($proxyPort)) {
+            curl_setopt($ch, CURLOPT_PROXY, $proxyHost . ':' . $proxyPort);
+            curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5_HOSTNAME);
+            if (!empty($proxyUser)) {
+                curl_setopt($ch, CURLOPT_PROXYUSERPWD, $proxyUser . ':' . $proxyPass);
+            }
         }
+
+        if ($range !== '') {
+            curl_setopt($ch, CURLOPT_RANGE, $range);
+        }
+
+        $respHeaders = [];
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($curl, $header) use (&$respHeaders) {
+            $len = strlen($header);
+            $parts = explode(':', trim($header), 2);
+            if (count($parts) !== 2) return $len;
+            $name = strtolower(trim($parts[0]));
+            $keep = ['content-type', 'content-range', 'accept-ranges', 'cache-control', 'etag', 'last-modified'];
+            if (in_array($name, $keep, true)) {
+                $respHeaders[$name] = trim($parts[1]);
+            }
+            return $len;
+        });
+
+        $data = curl_exec($ch);
+        $result = [
+            'data' => $data,
+            'http_code' => curl_getinfo($ch, CURLINFO_HTTP_CODE),
+            'error' => curl_error($ch),
+            'headers' => $respHeaders,
+        ];
+        curl_close($ch);
+        return $result;
+    };
+
+    $result = $fetchSegment($rangeHeader);
+    // 直播 TS 分片通常不支持 Range，源站回 416 时去掉 Range 重试一次
+    if ($rangeHeader !== '' && $result['http_code'] == 416 && $result['error'] === '') {
+        $result = $fetchSegment('');
     }
-    
-    if (isset($_SERVER['HTTP_RANGE'])) {
-        curl_setopt($ch, CURLOPT_RANGE, $_SERVER['HTTP_RANGE']);
-    }
-    
-    $data = curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $error = curl_error($ch);
-    curl_close($ch);
-    
-    if ($error || $data === false) {
+
+    $data = $result['data'];
+    $http_code = $result['http_code'];
+    $error = $result['error'];
+    $respHeaders = $result['headers'];
+
+    if ($error !== '' || $data === false) {
         http_response_code(502);
-        header('Content-Type: text/plain');
-        echo "片段获取失败: " . $error;
+        header('Content-Type: text/plain; charset=utf-8');
+        $reason = $error !== '' ? $error : 'curl returned false';
+        error_log('proxy.php segment failed: ' . $reason . ' | ' . $url);
+        echo "Segment fetch failed: " . $reason . "\nRequest URL: " . $url;
         exit;
     }
-    
-    if ($http_code == 206) {
-        http_response_code(206);
-    } else {
-        http_response_code(200);
+
+    if ($http_code >= 400) {
+        // 源站错误原样透传，不再统一伪装成 502
+        http_response_code($http_code);
+        header('Content-Type: text/plain; charset=utf-8');
+        error_log('proxy.php segment upstream HTTP ' . $http_code . ' | ' . $url);
+        echo "Segment fetch failed: HTTP " . $http_code . "\nRequest URL: " . $url;
+        exit;
     }
-    header('Content-Type: video/MP2T');
+
+    http_response_code($http_code == 206 ? 206 : 200);
+    $contentType = isset($respHeaders['content-type']) ? $respHeaders['content-type'] : 'video/MP2T';
+    header('Content-Type: ' . $contentType);
     header('Content-Length: ' . strlen($data));
-    header('Accept-Ranges: bytes');
-    header('Cache-Control: public, max-age=86400');
+    if ($http_code == 206 && isset($respHeaders['content-range'])) {
+        header('Content-Range: ' . $respHeaders['content-range']);
+    }
+    header('Accept-Ranges: ' . (isset($respHeaders['accept-ranges']) ? $respHeaders['accept-ranges'] : 'bytes'));
+    header('Cache-Control: ' . (isset($respHeaders['cache-control']) ? $respHeaders['cache-control'] : 'no-cache'));
+    if (isset($respHeaders['etag'])) header('ETag: ' . $respHeaders['etag']);
+    if (isset($respHeaders['last-modified'])) header('Last-Modified: ' . $respHeaders['last-modified']);
     header('Access-Control-Allow-Origin: *');
     echo $data;
     exit;
@@ -177,12 +224,13 @@ if ($action === 'segment') {
 
 // ======================== 流请求处理（M3U8） ========================
 if ($action === 'stream' && !empty($url)) {
-    $decodedUrl = urldecode($url);
-    while (strpos($decodedUrl, '%') !== false && preg_match('/%[0-9A-Fa-f]{2}/', $decodedUrl)) {
-        $decoded = urldecode($decodedUrl);
-        if ($decoded === $decodedUrl) break;
-        $decodedUrl = $decoded;
-    }
+    // $_GET 参数已由 PHP 解码一次，不能再 urldecode：
+    // 否则 '+' 会变成空格、'%25' 会变成孤立的 '%'，curl 会报
+    // "URL rejected: Malformed input to a URL function"
+    $decodedUrl = trim($url);
+    $decodedUrl = preg_replace('/[\r\n\t]/', '', $decodedUrl);
+    // 兼容外部直接传入未编码空格的调用方
+    $decodedUrl = str_replace(' ', '%20', $decodedUrl);
     
     $ch = curl_init();
     curl_setopt_array($ch, [
@@ -210,10 +258,25 @@ if ($action === 'stream' && !empty($url)) {
     $error = curl_error($ch);
     curl_close($ch);
     
-    if ($error || $content === false || $http_code >= 400) {
+    if ($error !== '' || $content === false) {
         http_response_code(502);
-        header('Content-Type: text/plain');
-        echo "无法获取视频流: " . $error;
+        header('Content-Type: text/plain; charset=utf-8');
+        $reason = $error !== '' ? $error : 'curl returned false';
+        error_log('proxy.php stream failed: ' . $reason . ' | ' . $decodedUrl);
+        echo "Stream fetch failed: " . $reason
+            . "\nRequest URL: " . $decodedUrl
+            . "\nFinal URL: " . $final_url;
+        exit;
+    }
+
+    if ($http_code >= 400) {
+        // 源站错误原样透传，代理自身故障才用 502
+        http_response_code($http_code);
+        header('Content-Type: text/plain; charset=utf-8');
+        error_log('proxy.php stream upstream HTTP ' . $http_code . ' | ' . $decodedUrl);
+        echo "Stream fetch failed: HTTP " . $http_code
+            . "\nRequest URL: " . $decodedUrl
+            . "\nFinal URL: " . $final_url;
         exit;
     }
     

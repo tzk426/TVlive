@@ -11,6 +11,11 @@
 四川卫视4K[3840*2160],http://61.150.160.70:6610/000000002000/201500000672/index.m3u8?zte_offset=30&ispcode=2&starttime=
 CCTV16 4K[3840*2160],http://61.150.160.70:6610/000000002000/201500000508/index.m3u8?zte_offset=30&ispcode=2&starttime=
 
+天津卫视4K[3840*2160],http://61.150.160.70:6610/000000002000/201500000791/index.m3u8?zte_offset=0&ispcode=2&starttime=
+辽宁卫视4K[3840*2160],http://61.150.160.70:6610/000000002000/201500000792/index.m3u8?zte_offset=0&ispcode=2&starttime=
+江西卫视4K[3840*2160],http://61.150.160.70:6610/000000002000/201500000793/index.m3u8?zte_offset=0&ispcode=2&starttime=
+重庆卫视4K[3840*2160],http://61.150.160.70:6610/000000002000/201500000794/index.m3u8?zte_offset=0&ispcode=2&starttime=
+贵州卫视4K[3840*2160],http://61.150.160.70:6610/000000002000/201500000795/index.m3u8?zte_offset=0&ispcode=2&starttime=
 
 湖南,#genre#
 湖南经视[1920*1080],http://61.150.160.70:6610/000000002000/201500000068/index.m3u8?zte_offset=30&ispcode=2&starttime=

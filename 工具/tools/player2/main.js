@@ -25,6 +25,7 @@ let savedVolumeBeforeMute = 1.0;
 
 // SOCKS5代理相关
 let useProxy = false;
+let playRequestSeq = 0; // 异步检测期间防止旧播放结果覆盖新播放
 let proxyConfig = { host: '', port: '', user: '', pass: '' };
 let proxyPhpUrl = 'proxy.php';
 
@@ -90,6 +91,86 @@ function getFileExtension(url) {
     const match = url.match(/\.([^.?]+)(?:\?|#|$)/);
     return match ? match[1].toLowerCase() : '';
   }
+}
+
+// 从 proxy.php?...&url=xxx 中还原真实源地址，避免拿 proxy.php 的扩展名判断类型
+function unwrapProxyUrl(url) {
+  if (!url || url.indexOf('proxy.php') === -1) return url;
+  const match = url.match(/[?&]url=([^&]*)/);
+  if (!match) return url;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch (e) {
+    return match[1];
+  }
+}
+
+// 同步特征判断：扩展名 / URL 路径 / 查询串
+function guessIsM3U8(url) {
+  if (!url || /^(blob:|data:)/i.test(url)) return false;
+  const real = unwrapProxyUrl(url);
+  try {
+    const u = new URL(real, window.location.href);
+    const path = u.pathname.toLowerCase();
+    if (path.endsWith('.m3u8')) return true;
+    if (u.search.toLowerCase().indexOf('.m3u8') !== -1) return true;
+    // 无扩展名但路径带明确 HLS 特征
+    if (/(^|\/)(hls|m3u8|playlist|index)(\/|$)/.test(path)) return true;
+  } catch (e) {
+    if (real.toLowerCase().indexOf('.m3u8') !== -1) return true;
+  }
+  return false;
+}
+
+// 内容探测：读取开头若干字节，确认是否以 #EXTM3U 开头
+async function sniffIsM3U8(url) {
+  if (!url || /^(blob:|data:)/i.test(url)) return false;
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
+    const resp = await fetch(url, {
+      headers: { Range: 'bytes=0-2047' },
+      signal: controller ? controller.signal : undefined
+    });
+    if (timer) clearTimeout(timer);
+    if (!resp.ok) return false;
+
+    let head = '';
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let received = 0;
+      while (received < 2048) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        head += decoder.decode(value, { stream: true });
+        received += value.length;
+        if (head.indexOf('#EXTM3U') !== -1) break;
+      }
+      try {
+        const p = reader.cancel();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (e) {}
+    } else {
+      head = (await resp.text()).slice(0, 2048);
+    }
+    return /^\s*#EXTM3U/.test(head.replace(/^\uFEFF/, ''));
+  } catch (e) {
+    return false;
+  }
+}
+
+// 综合判断 HLS：先看特征，拿不准再探测内容
+async function detectIsM3U8(url, fileObject) {
+  if (fileObject || !url) return false;
+  if (guessIsM3U8(url)) return true;
+
+  const real = unwrapProxyUrl(url);
+  const ext = getFileExtension(real);
+  const knownNonHls = ['mp4', 'flv', 'mkv', 'webm', 'mp3', 'm4a', 'aac', 'ogg', 'ogv', 'avi', 'mov', 'wmv', 'ts'];
+  if (knownNonHls.indexOf(ext) !== -1) return false;
+
+  return await sniffIsM3U8(url);
 }
 
 function escapeHtml(str) {
@@ -1947,7 +2028,8 @@ function playWithXGPlayer(url, fileObject = null) {
   } catch(e) { showPlayError('flv_error', '播放器初始化失败', url); }
 }
 
-function playCore(url, fileObject = null, isLocal = false) {
+async function playCore(url, fileObject = null, isLocal = false) {
+  const seq = ++playRequestSeq;
   stopPlaybackInternal(true, true);
   currentVideoUrl = url;
   
@@ -1961,13 +2043,16 @@ function playCore(url, fileObject = null, isLocal = false) {
     return;
   }
   
-  const ext = getFileExtension(url);
-  const isFlv = ext === 'flv' || url.includes('.flv');
-  const isM3U8 = ext === 'm3u8' || url.includes('.m3u8');
-  const isMkv = ext === 'mkv' || url.includes('.mkv');
-  
   let finalUrl = url;
   if (useProxy && !isLocal && !url.startsWith('blob:') && !url.includes('proxy.php')) finalUrl = getProxyUrl(url);
+  
+  // 用代理内的真实地址判断格式，避免被 proxy.php 的扩展名误导
+  const realUrl = unwrapProxyUrl(finalUrl);
+  const ext = getFileExtension(realUrl);
+  const isFlv = ext === 'flv' || realUrl.includes('.flv');
+  const isMkv = ext === 'mkv' || realUrl.includes('.mkv');
+  const isM3U8 = await detectIsM3U8(finalUrl, fileObject);
+  if (seq !== playRequestSeq) return; // 异步探测期间又发起了新播放
   
   if ((isFlv || isMkv) && typeof Player !== 'undefined') playWithXGPlayer(finalUrl, fileObject);
   else playWithNativePlayer(finalUrl, isM3U8, fileObject);
@@ -2560,7 +2645,8 @@ document.addEventListener('click', function(e) {
   });
   
   const srcParam = new URLSearchParams(window.location.search).get('src');
-  if (srcParam && srcParam.startsWith('http')) setTimeout(() => play(decodeURIComponent(srcParam)), 100);
+  // URLSearchParams.get() 已经解码过，不能再 decodeURIComponent
+  if (srcParam && srcParam.startsWith('http')) setTimeout(() => play(srcParam), 100);
 });
 
 // ==================== 回看功能 ====================
